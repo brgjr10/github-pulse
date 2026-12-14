@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="public/logo.png" alt="Logo" width="120" />
-
 # GitHub Pulse
 
 **Everything trending on GitHub right now, in one place — fastest climbers, brand-new entrants, and how long each repo has been trending.**
@@ -118,7 +116,7 @@ tenure numbers are never presented as more than the data supports.
 ## Project structure
 
 ```text
-trending_gh_explore/
+github-pulse/
 ├── docker-compose.yml        # supported deployment (port 8080)
 ├── Dockerfile                # build → nginx + updater in one image
 ├── nginx.conf                # static serving, gzip, cache headers

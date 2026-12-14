@@ -38,12 +38,23 @@ const TABS = [
   { id: 'stats', label: 'Stats' },
   { id: 'feed', label: 'Activity' },
 ];
-const THIS_REPO = 'https://github.com/brgjr10/trending_gh_explore';
+const THIS_REPO = 'https://github.com/brgjr10/github-pulse';
 const UPSTREAM_REPO = 'https://github.com/furkankoykiran/awesome-trending-repos';
 
 function paramValue(name, allowed, fallback) {
   const value = new URLSearchParams(window.location.search).get(name);
   return allowed.includes(value) ? value : fallback;
+}
+
+function BrandMark({ className = 'h-9 w-9' }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={`inline-flex shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent ${className}`}
+    >
+      <TrendingUp className="h-5 w-5" />
+    </span>
+  );
 }
 
 function TabButton({ active, onClick, children }) {
@@ -323,7 +334,7 @@ const App = () => {
             className="flex shrink-0 items-center gap-2.5"
             aria-label="GitHub Pulse — back to trending"
           >
-            <img src="./logo.png" alt="" className="h-9 w-9 rounded-lg object-contain" />
+            <BrandMark />
             <span className="text-[17px] font-extrabold tracking-tight whitespace-nowrap">
               GitHub<span className="text-accent"> Pulse</span>
             </span>
@@ -720,7 +731,7 @@ const App = () => {
         <div className="mx-auto grid max-w-[1400px] gap-8 px-4 py-10 sm:px-6 md:grid-cols-3">
           <div>
             <div className="flex items-center gap-2.5">
-              <img src="./logo.png" alt="" className="h-8 w-8 rounded-lg object-contain" />
+              <BrandMark className="h-8 w-8" />
               <span className="text-base font-extrabold tracking-tight">
                 GitHub<span className="text-accent"> Pulse</span>
               </span>

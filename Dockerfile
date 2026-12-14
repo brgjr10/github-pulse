@@ -26,9 +26,6 @@ RUN apk add --no-cache nginx
 
 # Merge built assets + public data files into the nginx root
 COPY --from=builder /app/dist /app/public
-COPY --from=builder /app/public/logo.png /app/public/logo.png
-COPY --from=builder /app/public/favicon.png /app/public/favicon.png
-COPY --from=builder /app/public/og-image.png /app/public/og-image.png
 COPY --from=builder /app/public/.nojekyll /app/public/.nojekyll
 COPY --from=builder /app/public/CNAME /app/public/CNAME
 
@@ -42,7 +39,7 @@ COPY scripts ./scripts
 # from container-start instead of the full tracked history.
 COPY --from=builder /app/.data /app/.data
 
-# nginx serves from /app/public (so ./data/trending.json and ./logo.png resolve)
+# nginx serves from /app/public (so ./data/trending.json resolves)
 RUN rm -f /etc/nginx/http.d/default.conf
 COPY nginx.conf /etc/nginx/nginx.conf
 
