@@ -37,6 +37,11 @@ COPY package.json ./
 COPY --from=builder /app/node_modules ./node_modules
 COPY scripts ./scripts
 
+# Historical daily snapshots power the "trending since / days on trend"
+# display. Without them a Docker deployment would start counting tenure
+# from container-start instead of the full tracked history.
+COPY --from=builder /app/.data /app/.data
+
 # nginx serves from /app/public (so ./data/trending.json and ./logo.png resolve)
 RUN rm -f /etc/nginx/http.d/default.conf
 COPY nginx.conf /etc/nginx/nginx.conf

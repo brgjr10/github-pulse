@@ -66,6 +66,55 @@ export async function fetchRepositoryLanguage(owner, repo) {
 }
 
 /**
+ * Fetch the metadata the cards and detail view display, in ONE API call.
+ *
+ * The mercy preview makes repos.get return `topics`, so this replaces the
+ * old stats+topics pair (2 calls) with a single request. Called from the
+ * scheduled updater only, batched with delays — never per page view.
+ *
+ * @param {string} owner - Repository owner
+ * @param {string} repo - Repository name
+ * @returns {Promise<Object|null>} Meta fields, or null when the repo is gone
+ */
+export async function fetchRepoMeta(owner, repo) {
+  const octokit = getOctokit();
+
+  try {
+    const response = await octokit.rest.repos.get({
+      owner,
+      repo,
+      mediaType: {
+        previews: ['mercy']
+      }
+    });
+    const d = response.data;
+
+    return {
+      createdAt: d.created_at || null,
+      pushedAt: d.pushed_at || null,
+      updatedAt: d.updated_at || null,
+      openIssues: typeof d.open_issues_count === 'number' ? d.open_issues_count : null,
+      watchers: typeof d.subscribers_count === 'number' ? d.subscribers_count : null,
+      sizeKb: typeof d.size === 'number' ? d.size : null,
+      license: d.license?.name || null,
+      homepage: d.homepage ? d.homepage : null,
+      isArchived: !!d.archived,
+      isFork: !!d.fork,
+      defaultBranch: d.default_branch || 'main',
+      topics: Array.isArray(d.topics) ? d.topics.slice(0, 8) : [],
+      // Exact counts replace the rounded values scraped from the trending page.
+      exactStars: d.stargazers_count,
+      exactForks: d.forks_count
+    };
+  } catch (error) {
+    if (error.status === 404) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
  * Fetch repository topics
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
@@ -243,7 +292,7 @@ export async function batchEnrichRepositories(repos, options = {}) {
  * @param {string} repo - Repository name
  * @returns {Promise<string|null>} First image URL from README or null
  */
-export async function fetchReadmeImage(owner, repo) {
+export async function fetchReadmeImage(owner, repo, { defaultBranch = null } = {}) {
   const octokit = getOctokit();
 
   try {
@@ -372,11 +421,15 @@ export async function fetchReadmeImage(owner, repo) {
     const withoutLogos = scored.filter(img => !img.isLogo);
     const best = (withoutLogos.length > 0 ? withoutLogos : scored)[0];
 
-    // Resolve relative URLs against the repo's default branch
+    // Resolve relative URLs against the repo's default branch. The caller
+    // usually streams this in from the meta fetch, saving a second API call.
     let imageUrl = best.url;
     if (!/^https?:\/\//i.test(imageUrl) && !/^\/\//i.test(imageUrl)) {
-      const repoResponse = await octokit.rest.repos.get({ owner, repo });
-      const branch = repoResponse.data.default_branch || 'main';
+      let branch = defaultBranch;
+      if (!branch) {
+        const repoResponse = await octokit.rest.repos.get({ owner, repo });
+        branch = repoResponse.data.default_branch || 'main';
+      }
       const cleanPath = imageUrl.replace(/^\.\//, '');
       imageUrl = `https://raw.githubusercontent.com/${owner}/${repo}/refs/heads/${branch}/${cleanPath}`;
     }
@@ -390,7 +443,7 @@ export async function fetchReadmeImage(owner, repo) {
       await new Promise(resolve => setTimeout(resolve, waitMs));
       // Retry once after backoff
       try {
-        return await fetchReadmeImage(owner, repo);
+        return await fetchReadmeImage(owner, repo, { defaultBranch });
       } catch {
         return null;
       }
@@ -444,5 +497,7 @@ export default {
   fillMissingLanguages,
   fetchRepositoryLanguage,
   fetchRepositoryTopics,
-  fetchRepositoryStats
+  fetchRepositoryStats,
+  fetchRepoMeta,
+  fetchReadmeImage
 };

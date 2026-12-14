@@ -1,547 +1,789 @@
-import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
-import { 
-  TrendingUp, 
-  Star, 
-  GitFork, 
-  Github, 
-  ExternalLink, 
-  PieChart, 
-  Code2, 
-  Zap,
-  Globe,
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
   Search,
-  Filter,
-  ArrowUpRight,
-  TrendingDown,
-  ChevronRight,
+  X,
+  Sun,
+  Moon,
+  Github,
+  LayoutGrid,
+  List,
+  Sparkles,
+  TrendingUp,
+  Flame,
+  Clock,
+  SearchX,
+  RefreshCw,
   Bell,
-  Calendar,
-  Layers
+  Rss,
 } from 'lucide-react';
-import { 
-  AreaChart, 
-  Area, 
-  XAxis, 
-  YAxis, 
-  CartesianGrid, 
-  Tooltip, 
-  ResponsiveContainer,
-  BarChart,
-  Bar,
-  Cell
-} from 'recharts';
+import { compact, int, timeAgo, fmtDate } from './lib/format.js';
+import {
+  keyOf,
+  SORTS,
+  sortRepos,
+  filterRepos,
+  languageCounts,
+  backendRankMap,
+  newTrending,
+  totalStarsToday,
+  hasTenure,
+} from './lib/repos.js';
+import { RepoCard, RepoListRow } from './components/RepoCard.jsx';
+import RepoDrawer from './components/RepoDrawer.jsx';
+import StatsView from './components/StatsView.jsx';
 
-// --- Utility for color tokens ---
-const getLangColor = (lang) => {
-  const colors = {
-    'JavaScript': '#f1e05a',
-    'TypeScript': '#3178c6',
-    'Python': '#3572A5',
-    'Go': '#00ADD8',
-    'Rust': '#dea584',
-    'Shell': '#89e051',
-    'HTML': '#e34c26',
-    'CSS': '#563d7c',
-    'C++': '#f34b7d',
-    'Java': '#b07219'
-  };
-  return colors[lang] || '#94a3b8';
-};
+const PAGE_SIZE = 30;
+const TABS = [
+  { id: 'trending', label: 'Trending' },
+  { id: 'stats', label: 'Stats' },
+  { id: 'feed', label: 'Activity' },
+];
+const THIS_REPO = 'https://github.com/brgjr10/trending_gh_explore';
+const UPSTREAM_REPO = 'https://github.com/furkankoykiran/awesome-trending-repos';
 
-/**
- * README screenshot for one repo card.
- *
- * The card grid never waits on images. This slot paints the moment its own file
- * arrives instead of holding the page for the whole batch, so a slow or dead
- * README image costs one tile rather than the whole view.
- *
- * Three details carry that:
- * - The slot is reserved up front (aspect-video + surface), so a late image does
- *   not reflow the grid around it.
- * - `loading="lazy"` keeps off-screen screenshots from competing for bandwidth
- *   with the ones actually above the fold, and the first row asks for high
- *   priority so the visible tiles win the race.
- * - `onError` collapses the slot. Hiding only the <img> would leave the reserved
- *   frame behind as a permanent empty rectangle for any repo whose image 404s.
- */
-const RepoScreenshot = ({ repo, priority }) => {
-  const [status, setStatus] = useState('loading');
+function paramValue(name, allowed, fallback) {
+  const value = new URLSearchParams(window.location.search).get(name);
+  return allowed.includes(value) ? value : fallback;
+}
 
-  // Collapse the whole slot, not just the <img>. Returning null here is what
-  // removes the reserved frame; hiding only the image would leave an empty
-  // grey rectangle behind for every repo whose image 404s.
-  if (!repo.readmeImage || status === 'error') return null;
-
+function TabButton({ active, onClick, children }) {
   return (
-    <div className="relative aspect-video overflow-hidden rounded-xl border border-white/5 bg-white/5">
-      {status === 'loading' && (
-        <div className="absolute inset-0 animate-pulse bg-white/5" aria-hidden="true" />
-      )}
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      className={`shrink-0 rounded-full px-4 py-1.5 text-sm font-semibold whitespace-nowrap transition-colors ${
+        active ? 'bg-btn text-btnink' : 'text-muted hover:text-ink'
+      }`}
+    >
+      {children}
+    </button>
+  );
+}
 
-      <img
-        src={repo.readmeImage}
-        alt={`${repo.name} screenshot`}
-        className={`h-full w-full object-cover transition-opacity duration-500 ${
-          status === 'ready' ? 'opacity-100' : 'opacity-0'
-        }`}
-        loading="lazy"
-        decoding="async"
-        fetchPriority={priority ? 'high' : 'auto'}
-        onLoad={() => setStatus('ready')}
-        onError={() => setStatus('error')}
-      />
+function StatStrip({ repos, meta, tracking }) {
+  const newCount = repos.filter((repo) => repo.isNew).length;
+  const stats = [
+    { label: 'Tracking today', value: int(repos.length), sub: 'repositories' },
+    { label: 'Stars today', value: `+${compact(totalStarsToday(repos))}`, sub: 'across the whole list' },
+    { label: 'New today', value: int(newCount), sub: 'first time trending' },
+    {
+      label: 'Trending history',
+      value: tracking ? `${meta.snapshotsTracked} days` : 'Collecting',
+      sub: tracking ? `tracked since ${fmtDate(meta.historyFrom)}` : 'tenure builds day by day',
+    },
+  ];
+  return (
+    <div className="grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line lg:grid-cols-4">
+      {stats.map((stat) => (
+        <div key={stat.label} className="bg-surface px-4 py-3.5">
+          <div className="text-[11px] font-semibold tracking-wide text-faint uppercase">{stat.label}</div>
+          <div className="mt-1 text-2xl font-black tracking-tight tabular-nums text-ink">{stat.value}</div>
+          <div className="truncate text-xs text-muted">{stat.sub}</div>
+        </div>
+      ))}
     </div>
   );
-};
+}
+
+function SkeletonGrid() {
+  return (
+    <div className="pt-8" aria-label="Loading trending repositories">
+      <div className="h-9 w-72 max-w-full animate-pulse rounded-lg bg-surface2" />
+      <div className="mt-3 h-4 w-[28rem] max-w-full animate-pulse rounded bg-surface2" />
+      <div className="mt-6 grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line lg:grid-cols-4">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div key={i} className="bg-surface px-4 py-3.5">
+            <div className="h-3 w-24 animate-pulse rounded bg-surface2" />
+            <div className="mt-2 h-7 w-20 animate-pulse rounded bg-surface2" />
+            <div className="mt-2 h-3 w-28 animate-pulse rounded bg-surface2" />
+          </div>
+        ))}
+      </div>
+      <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+        {Array.from({ length: 8 }).map((_, i) => (
+          <div key={i} className="overflow-hidden rounded-2xl border border-line bg-surface">
+            <div className="aspect-video animate-pulse bg-surface2" />
+            <div className="space-y-3 p-4">
+              <div className="h-4 w-1/2 animate-pulse rounded bg-surface2" />
+              <div className="h-3.5 w-full animate-pulse rounded bg-surface2" />
+              <div className="h-3.5 w-4/5 animate-pulse rounded bg-surface2" />
+              <div className="h-3.5 w-2/5 animate-pulse rounded bg-surface2" />
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 const App = () => {
   const [data, setData] = useState(null);
   const [feed, setFeed] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState('All');
-  const [activeTab, setActiveTab] = useState('Trending'); // Trending, Stats, Feed
-  const [searchQuery, setSearchQuery] = useState('');
+  const [loadError, setLoadError] = useState(null);
 
-  useEffect(() => {
-    const fetchData = async () => {
+  const [tab, setTab] = useState(() => paramValue('tab', TABS.map((t) => t.id), 'trending'));
+  const [sort, setSort] = useState(() => paramValue('sort', SORTS.map((s) => s.id), 'growth'));
+  const [view, setView] = useState(() => paramValue('view', ['grid', 'list'], 'grid'));
+  const [language, setLanguage] = useState(
+    () => new URLSearchParams(window.location.search).get('lang') || 'All'
+  );
+  const [query, setQuery] = useState(() => new URLSearchParams(window.location.search).get('q') || '');
+  const [newOnly, setNewOnly] = useState(
+    () => new URLSearchParams(window.location.search).get('new') === '1'
+  );
+  const [selectedKey, setSelectedKey] = useState(
+    () => new URLSearchParams(window.location.search).get('repo') || null
+  );
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [theme, setTheme] = useState(() =>
+    document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const searchRef = useRef(null);
+  const sentinelRef = useRef(null);
+
+  const fetchData = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [trendingRes, feedRes] = await Promise.all([
+        fetch('./data/trending.json'),
+        fetch('./data/feed.json').catch(() => null),
+      ]);
+      if (!trendingRes.ok) throw new Error(`Request failed (HTTP ${trendingRes.status})`);
+      const trendingJson = await trendingRes.json();
+      let feedJson = [];
       try {
-        const [trendingRes, feedRes] = await Promise.all([
-          fetch('./data/trending.json'),
-          fetch('./data/feed.json').catch(() => ({ json: () => [] }))
-        ]);
-        
-        const trendingJson = await trendingRes.json();
-        let feedJson = [];
-        try {
-          feedJson = await feedRes.json();
-        } catch (e) {
-          feedJson = [];
-        }
-
-        setData(trendingJson);
-        setFeed(Array.isArray(feedJson) ? feedJson : []);
-      } catch (error) {
-        console.error('Error fetching data:', error);
-      } finally {
-        setLoading(false);
+        if (feedRes && feedRes.ok) feedJson = await feedRes.json();
+      } catch {
+        feedJson = [];
       }
-    };
-    fetchData();
+      setData(trendingJson);
+      setFeed(Array.isArray(feedJson) ? feedJson : []);
+    } catch (error) {
+      setLoadError(error);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-[#020617] flex items-center justify-center">
-        <div className="relative">
-          <motion.div 
-            animate={{ rotate: 360 }}
-            transition={{ duration: 1.5, repeat: Infinity, ease: "linear" }}
-            className="w-16 h-16 border-4 border-brand-primary/10 border-t-brand-primary rounded-full"
-          />
-          <div className="absolute inset-0 flex items-center justify-center">
-            <div className="w-8 h-8 bg-brand-primary/20 rounded-full blur-xl" />
-          </div>
-        </div>
-      </div>
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
+
+  // Keep relative timestamps ("updated 2h ago") honest while the page sits open.
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Theme: CSS variables do the work; only the attribute flips.
+  useEffect(() => {
+    if (theme === 'light') {
+      document.documentElement.dataset.theme = 'light';
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+    try {
+      localStorage.setItem('gp-theme', theme);
+    } catch {
+      // storage unavailable — theme still applies for this visit
+    }
+  }, [theme]);
+
+  // URL as shareable state: tab, search, filters, sort, view, open repo.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const params = new URLSearchParams();
+      if (tab !== 'trending') params.set('tab', tab);
+      if (query) params.set('q', query);
+      if (language !== 'All') params.set('lang', language);
+      if (sort !== 'growth') params.set('sort', sort);
+      if (view !== 'grid') params.set('view', view);
+      if (newOnly) params.set('new', '1');
+      if (selectedKey) params.set('repo', selectedKey);
+      const qs = params.toString();
+      const next = qs ? `?${qs}` : window.location.pathname;
+      if (next !== `${window.location.pathname}${window.location.search}`) {
+        window.history.replaceState(null, '', next);
+      }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [tab, query, language, sort, view, newOnly, selectedKey]);
+
+  useEffect(() => {
+    const onPop = () => {
+      setTab(paramValue('tab', TABS.map((t) => t.id), 'trending'));
+      setSort(paramValue('sort', SORTS.map((s) => s.id), 'growth'));
+      setView(paramValue('view', ['grid', 'list'], 'grid'));
+      setLanguage(new URLSearchParams(window.location.search).get('lang') || 'All');
+      setQuery(new URLSearchParams(window.location.search).get('q') || '');
+      setNewOnly(new URLSearchParams(window.location.search).get('new') === '1');
+      setSelectedKey(new URLSearchParams(window.location.search).get('repo') || null);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  // "/" focuses search from anywhere (unless already typing).
+  useEffect(() => {
+    const onKey = (event) => {
+      if (event.key !== '/') return;
+      const tag = document.activeElement?.tagName || '';
+      if (/INPUT|TEXTAREA|SELECT/.test(tag)) return;
+      event.preventDefault();
+      searchRef.current?.focus();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [query, language, sort, newOnly, tab, view]);
+
+  const repos = data?.repos ?? [];
+  const meta = data?.meta ?? {};
+  const tracking = hasTenure(meta);
+
+  const rankMap = useMemo(() => backendRankMap(repos), [repos]);
+  const languages = useMemo(() => languageCounts(repos), [repos]);
+  const filtered = useMemo(
+    () => sortRepos(filterRepos(repos, { query, language, newOnly }), sort),
+    [repos, query, language, newOnly, sort]
+  );
+  const visible = filtered.slice(0, visibleCount);
+  const fresh = useMemo(() => newTrending(repos, 8), [repos]);
+  const selectedRepo = selectedKey
+    ? repos.find((repo) => keyOf(repo) === selectedKey) || null
+    : null;
+
+  // A deep-linked ?repo= that no longer exists: drop it from the URL bar.
+  useEffect(() => {
+    if (selectedKey && data && !selectedRepo) setSelectedKey(null);
+  }, [selectedKey, data, selectedRepo]);
+
+  // Incremental rendering: 30 cards at a time, more as the sentinel nears.
+  // The payload is one static JSON file either way — this keeps the DOM
+  // (and off-screen README images) from bogging down the page.
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el) return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting) {
+          setVisibleCount((count) => (count >= filtered.length ? count : count + PAGE_SIZE));
+        }
+      },
+      { rootMargin: '700px' }
     );
-  }
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [filtered.length, tab, view, loading]);
 
-  const repos = data?.repos || [];
-  const filteredRepos = repos.filter(repo => {
-    const matchesLang = filter === 'All' || repo.language === filter;
-    const matchesSearch = repo.name.toLowerCase().includes(searchQuery.toLowerCase()) || 
-                          repo.owner.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                          (repo.description && repo.description.toLowerCase().includes(searchQuery.toLowerCase()));
-    return matchesLang && matchesSearch;
-  });
+  const openRepo = useCallback((repo) => setSelectedKey(keyOf(repo)), []);
+  const clearFilters = () => {
+    setQuery('');
+    setLanguage('All');
+    setNewOnly(false);
+  };
+  const activeFilterCount = (language !== 'All' ? 1 : 0) + (newOnly ? 1 : 0) + (query ? 1 : 0);
+  const showRail = tab === 'trending' && !query && language === 'All' && !newOnly && fresh.length > 0;
 
-  const languages = ['All', ...new Set(repos.map(r => r.language).filter(Boolean))];
+  const goToLanguage = (lang) => {
+    setLanguage(lang);
+    setTab('trending');
+    setNewOnly(false);
+    window.scrollTo({ top: 0 });
+  };
+
+  const tabs = (
+    <>
+      {TABS.map((t) => (
+        <TabButton key={t.id} active={tab === t.id} onClick={() => setTab(t.id)}>
+          {t.label}
+        </TabButton>
+      ))}
+    </>
+  );
 
   return (
-    <div className="min-h-screen bg-[#020617] text-slate-200 selection:bg-brand-primary/30">
-      {/* Background Decor */}
-      <div className="fixed inset-0 pointer-events-none">
-        <div className="absolute top-[-10%] left-[-10%] w-[40%] h-[40%] bg-brand-primary/10 blur-[120px] rounded-full" />
-        <div className="absolute bottom-[-10%] right-[-10%] w-[40%] h-[40%] bg-brand-secondary/10 blur-[120px] rounded-full" />
-      </div>
-
-      {/* Navigation */}
-      <nav className="fixed top-0 w-full z-50 glass border-b border-white/5 px-6 py-4">
-        <div className="max-w-7xl mx-auto flex items-center justify-between">
-          <div className="flex items-center gap-3 group cursor-pointer">
-            <div className="w-12 h-12 relative">
-              <img src="./logo.png" alt="Logo" className="w-full h-full object-contain animate-float" />
-            </div>
-            <span className="text-2xl font-heading font-bold tracking-tight text-gradient">
-              Awesome Trends
+    <div className="min-h-[100dvh] bg-bg text-ink">
+      <header className="sticky top-0 z-40 border-b border-line bg-bg/85 backdrop-blur">
+        <div className="mx-auto flex h-[60px] max-w-[1400px] items-center gap-3 px-4 sm:px-6">
+          <button
+            type="button"
+            onClick={() => {
+              setTab('trending');
+              window.scrollTo({ top: 0 });
+            }}
+            className="flex shrink-0 items-center gap-2.5"
+            aria-label="GitHub Pulse — back to trending"
+          >
+            <img src="./logo.png" alt="" className="h-9 w-9 rounded-lg object-contain" />
+            <span className="text-[17px] font-extrabold tracking-tight whitespace-nowrap">
+              GitHub<span className="text-accent"> Pulse</span>
             </span>
-          </div>
+          </button>
+          <span className="hidden text-sm text-faint xl:block">What’s popping on GitHub</span>
 
-          <div className="hidden md:flex items-center gap-1 bg-white/5 p-1 rounded-2xl border border-white/5">
-            {['Trending', 'Stats', 'Feed'].map((tab) => (
-              <button
-                key={tab}
-                onClick={() => setActiveTab(tab)}
-                className={`px-6 py-2 rounded-xl text-sm font-semibold transition-all duration-300 ${
-                  activeTab === tab 
-                  ? 'bg-brand-primary text-white shadow-lg shadow-brand-primary/20' 
-                  : 'text-slate-400 hover:text-white hover:bg-white/5'
-                }`}
-              >
-                {tab}
-              </button>
-            ))}
-          </div>
+          <nav className="mx-auto hidden items-center gap-1 rounded-full border border-line bg-surface p-1 md:flex" aria-label="Sections">
+            {tabs}
+          </nav>
 
-          <div className="flex items-center gap-4">
-            <a href="https://github.com/furkankoykiran/awesome-trending-repos" target="_blank" rel="noopener noreferrer" className="p-3 glass-card rounded-xl group transition-all">
-              <Github className="w-5 h-5 text-slate-400 group-hover:text-white" />
+          <div className="ml-auto flex shrink-0 items-center gap-2 md:ml-0">
+            {data?.date ? (
+              <span className="hidden items-center gap-1.5 text-xs whitespace-nowrap text-faint lg:inline-flex" title={fmtDate(data.date)}>
+                <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                Updated {timeAgo(data.date, nowMs)}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setTheme((current) => (current === 'light' ? 'dark' : 'light'))}
+              aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-muted transition-colors hover:text-ink"
+            >
+              {theme === 'light' ? (
+                <Moon className="h-4.5 w-4.5" aria-hidden="true" />
+              ) : (
+                <Sun className="h-4.5 w-4.5" aria-hidden="true" />
+              )}
+            </button>
+            <a
+              href={THIS_REPO}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="This site’s source code on GitHub"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-muted transition-colors hover:text-ink"
+            >
+              <Github className="h-4.5 w-4.5" aria-hidden="true" />
             </a>
           </div>
         </div>
-      </nav>
+        <nav className="scrollbar-none flex gap-1 overflow-x-auto px-4 pb-2.5 md:hidden" aria-label="Sections">
+          {tabs}
+        </nav>
+      </header>
 
-      <main className="pt-32 pb-20 px-6 max-w-7xl mx-auto relative z-10">
-        <AnimatePresence mode="wait">
-          {activeTab === 'Trending' && (
-            <motion.div
-              key="trending"
-              initial={{ opacity: 0, y: 20 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -20 }}
-              transition={{ duration: 0.4 }}
-              className="space-y-12"
+      <main className="mx-auto max-w-[1400px] px-4 pb-4 sm:px-6">
+        {loading && !data ? (
+          <SkeletonGrid />
+        ) : loadError && !data ? (
+          <div className="mx-auto max-w-lg pt-24 pb-16 text-center">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-line bg-surface">
+              <RefreshCw className="h-6 w-6 text-muted" aria-hidden="true" />
+            </div>
+            <h1 className="mt-4 text-2xl font-extrabold tracking-tight">Couldn’t load the trending snapshot</h1>
+            <p className="mt-2 text-sm leading-relaxed text-muted">
+              The page reads one static file (<code className="font-mono text-[13px]">./data/trending.json</code>)
+              that the updater refreshes on a schedule. Check your connection and try again.
+            </p>
+            <p className="mt-2 font-mono text-xs text-faint">{loadError.message}</p>
+            <button
+              type="button"
+              onClick={fetchData}
+              className="mt-5 inline-flex items-center gap-2 rounded-lg bg-btn px-4 py-2 text-sm font-bold text-btnink transition-opacity hover:opacity-85"
             >
-              {/* Hero Section */}
-              <div className="relative py-10">
-                <div className="space-y-6 max-w-3xl">
-                  <motion.div 
-                    initial={{ opacity: 0, x: -20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-brand-primary/10 border border-brand-primary/20 text-brand-primary text-xs font-bold uppercase tracking-widest"
-                  >
-                    <Zap className="w-3.5 h-3.5" /> Curated for Developers
-                  </motion.div>
-                  <h1 className="text-6xl md:text-7xl font-heading font-black leading-tight tracking-tighter">
-                    The <span className="text-gradient">Pulse</span> of Open Source.
-                  </h1>
-                  <p className="text-xl text-slate-400 leading-relaxed font-medium max-w-2xl">
-                    Discover tomorrow's breakout projects today. Real-time insights, 
-                    growth tracking, and historical data served in a premium experience.
-                  </p>
-                  {data?.date && (
-                    <p className="text-xs text-slate-500 font-semibold">
-                      Last updated: {new Date(data.date).toLocaleString()}
+              <RefreshCw className="h-4 w-4" aria-hidden="true" /> Retry
+            </button>
+          </div>
+        ) : (
+          <>
+            {tab === 'trending' && (
+              <>
+                <div className="flex flex-wrap items-end justify-between gap-4 pt-8 pb-5">
+                  <div>
+                    <h1 className="text-3xl font-extrabold tracking-tight sm:text-4xl">Trending on GitHub</h1>
+                    <p className="mt-1.5 max-w-xl text-sm leading-relaxed text-muted sm:text-[15px]">
+                      Everything climbing right now — fastest today, brand-new entrants, and how long
+                      each repo has been on the list.
                     </p>
-                  )}
+                  </div>
+                  {data?.date ? (
+                    <p className="text-xs text-faint">
+                      Updated {timeAgo(data.date, nowMs)} · {fmtDate(data.date)} · {int(repos.length)} repos
+                    </p>
+                  ) : null}
                 </div>
-              </div>
 
-              {/* Filters & Search */}
-              <div className="flex flex-col md:flex-row gap-6 items-start md:items-center justify-between glass p-6 rounded-[2.5rem] border-white/5">
-                <div className="flex items-center gap-3 overflow-x-auto pb-2 md:pb-0 scrollbar-hide w-full md:w-auto">
-                  {languages.map(lang => (
+                <StatStrip repos={repos} meta={meta} tracking={tracking} />
+
+                {showRail && (
+                  <section className="mt-8" aria-label="New on trending today">
+                    <div className="flex items-baseline justify-between gap-3">
+                      <h2 className="flex items-center gap-2 text-base font-bold tracking-tight">
+                        <Sparkles className="h-4.5 w-4.5 text-amberish" aria-hidden="true" />
+                        Just landed on trending
+                      </h2>
+                      <span className="text-xs text-faint">{fresh.length} new entrant{fresh.length === 1 ? '' : 's'}</span>
+                    </div>
+                    <div className="scrollbar-none snap-x snap-mandatory -mx-4 flex gap-3 overflow-x-auto px-4 pt-3 pb-2 sm:mx-0 sm:px-0">
+                      {fresh.map((repo) => (
+                        <button
+                          key={keyOf(repo)}
+                          type="button"
+                          onClick={() => openRepo(repo)}
+                          className="w-[280px] shrink-0 snap-start rounded-2xl border border-line bg-surface p-4 text-left transition-colors hover:border-line2"
+                        >
+                          <span className="block truncate text-sm font-bold text-ink">
+                            <span className="font-medium text-muted">{repo.owner}/</span>
+                            {repo.name}
+                          </span>
+                          <span className="mt-1.5 line-clamp-2 block min-h-[2.5rem] text-[13px] leading-relaxed text-muted">
+                            {repo.description || 'No description yet.'}
+                          </span>
+                          <span className="mt-2.5 flex items-center justify-between text-xs">
+                            <span className="text-faint">{repo.language || 'Unknown'}</span>
+                            <span className="font-bold tabular-nums text-accent">
+                              +{compact(repo.starsToday)} today
+                            </span>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                <div className="mt-6 rounded-2xl border border-line bg-surface p-3 md:sticky md:top-[72px] md:z-30">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="relative min-w-[190px] flex-1">
+                      <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-faint" aria-hidden="true" />
+                      <input
+                        ref={searchRef}
+                        type="search"
+                        value={query}
+                        onChange={(event) => setQuery(event.target.value)}
+                        placeholder="Search name, owner, topic…"
+                        aria-label="Search repositories"
+                        className="w-full rounded-lg border border-line bg-surface2 py-2 pr-9 pl-9 text-sm text-ink placeholder:text-faint"
+                      />
+                      {query ? (
+                        <button
+                          type="button"
+                          onClick={() => setQuery('')}
+                          aria-label="Clear search"
+                          className="absolute top-1/2 right-2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-faint hover:text-ink"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      ) : (
+                        <kbd className="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 rounded border border-line px-1.5 text-[10px] font-semibold text-faint md:block">
+                          /
+                        </kbd>
+                      )}
+                    </div>
+
                     <button
-                      key={lang}
-                      onClick={() => setFilter(lang)}
-                      className={`px-5 py-2.5 rounded-2xl text-sm font-bold whitespace-nowrap transition-all duration-300 ${
-                        filter === lang 
-                        ? 'bg-brand-primary text-white shadow-xl shadow-brand-primary/30' 
-                        : 'bg-white/5 text-slate-400 hover:bg-white/10 border border-transparent hover:border-white/10'
+                      type="button"
+                      onClick={() => setNewOnly((value) => !value)}
+                      aria-pressed={newOnly}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-sm font-semibold transition-colors ${
+                        newOnly
+                          ? 'border-amberish/40 bg-amberish/10 text-amberish'
+                          : 'border-line bg-surface2 text-muted hover:text-ink'
                       }`}
                     >
-                      {lang}
+                      <Sparkles className="h-4 w-4" aria-hidden="true" />
+                      New only
                     </button>
-                  ))}
-                </div>
-                <div className="relative w-full md:w-80 group">
-                  <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500 group-focus-within:text-brand-primary transition-colors" />
-                  <input
-                    type="text"
-                    placeholder="Search projects..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="w-full bg-white/5 border border-white/10 rounded-[1.5rem] py-3.5 pl-12 pr-6 text-sm focus:outline-none focus:ring-4 focus:ring-brand-primary/20 focus:border-brand-primary/40 transition-all font-medium"
-                  />
-                </div>
-              </div>
 
-              {/* Grid List */}
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
-                {filteredRepos.map((repo, idx) => (
-                  <motion.div
-                    key={`${repo.owner}/${repo.name}`}
-                    initial={{ opacity: 0, y: 30 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    // Cap the stagger. At 100 repos an uncapped idx * 0.03 delays the
-                    // last card by 3s, which reads as a hang; 12 keeps the cascade
-                    // without making the tail wait on a count that keeps growing.
-                    transition={{ delay: Math.min(idx, 12) * 0.03, type: "spring", stiffness: 100 }}
-                    className="glass-card p-8 rounded-[2rem] flex flex-col justify-between group h-full relative overflow-hidden"
-                  >
-                    {/* Hover Effect Light */}
-                    <div className="absolute top-0 right-0 w-32 h-32 bg-brand-primary/10 blur-[60px] opacity-0 group-hover:opacity-100 transition-opacity" />
-                    
-                    <div className="space-y-6 relative z-10">
-                      {/* README Image */}
-                      <RepoScreenshot repo={repo} priority={idx < 6} />
+                    <label className="sr-only" htmlFor="sort-select">
+                      Sort repositories
+                    </label>
+                    <select
+                      id="sort-select"
+                      value={sort}
+                      onChange={(event) => setSort(event.target.value)}
+                      className="rounded-lg border border-line bg-surface2 px-2.5 py-2 text-sm font-medium text-ink"
+                    >
+                      {SORTS.map((option) => (
+                        <option key={option.id} value={option.id}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
 
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-white/5 border border-white/5">
-                          <div 
-                            className="w-2.5 h-2.5 rounded-full ring-4 ring-white/5 shadow-[0_0_12px_rgba(0,0,0,0.5)]" 
-                            style={{ backgroundColor: getLangColor(repo.language) }}
-                          />
-                          <span className="text-[10px] font-black text-slate-300 uppercase tracking-[0.2em]">{repo.language || 'Any'}</span>
-                        </div>
-                        {repo.starsToday > 1000 && (
-                          <div className="bg-brand-accent/20 text-brand-accent text-[10px] font-black px-3 py-1.5 rounded-xl uppercase flex items-center gap-1.5 border border-brand-accent/20 animate-pulse">
-                            <Zap className="w-3 h-3 fill-brand-accent" /> Trending
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <h3 className="text-2xl font-heading font-bold truncate group-hover:text-brand-primary transition-colors tracking-tight">
-                          {repo.name}
-                        </h3>
-                        <p className="text-sm text-slate-500 font-semibold flex items-center gap-1.5">
-                          <Github className="w-3.5 h-3.5" /> {repo.owner}
-                        </p>
-                      </div>
-
-                      <p className="text-sm text-slate-400 font-medium line-clamp-3 leading-[1.6] min-h-[4.5rem]">
-                        {repo.description || "The repository maintainers haven't provided a description for this project yet."}
-                      </p>
-                    </div>
-
-                    <div className="mt-8 pt-6 border-t border-white/5 flex items-center justify-between relative z-10">
-                      <div className="flex items-center gap-5">
-                        <div className="flex flex-col">
-                          <div className="flex items-center gap-1.5 mb-1">
-                            <Star className="w-3.5 h-3.5 text-slate-500" />
-                            <span className="text-xs font-bold text-slate-500 uppercase tracking-wider">Stars</span>
-                          </div>
-                          <span className="text-lg font-black text-white">{(repo.stars / 1000).toFixed(1)}K</span>
-                        </div>
-                        <div className="w-px h-8 bg-white/5" />
-                        <div className="flex flex-col">
-                          <div className="flex items-center gap-1.5 mb-1">
-                            <TrendingUp className="w-3.5 h-3.5 text-emerald-500" />
-                            <span className="text-xs font-bold text-emerald-500 uppercase tracking-wider">Growth</span>
-                          </div>
-                          <span className="text-lg font-black text-emerald-400">+{repo.starsToday}</span>
-                        </div>
-                      </div>
-                      <a 
-                        href={repo.url} 
-                        target="_blank" 
-                        rel="noopener noreferrer"
-                        className="w-12 h-12 flex items-center justify-center bg-white/5 hover:bg-brand-primary rounded-2xl group/btn transition-all text-slate-400 hover:text-white border border-white/5 hover:border-brand-primary/50 shadow-lg hover:shadow-brand-primary/20"
+                    <div className="flex rounded-lg border border-line bg-surface2 p-0.5" role="group" aria-label="View mode">
+                      <button
+                        type="button"
+                        onClick={() => setView('grid')}
+                        aria-pressed={view === 'grid'}
+                        aria-label="Grid view"
+                        className={`inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
+                          view === 'grid' ? 'bg-surface text-ink shadow-[inset_0_0_0_1px_var(--line-strong)]' : 'text-faint hover:text-muted'
+                        }`}
                       >
-                        <ExternalLink className="w-5 h-5 transition-transform group-hover/btn:scale-110" />
-                      </a>
-                    </div>
-                  </motion.div>
-                ))}
-              </div>
-            </motion.div>
-          )}
-
-          {activeTab === 'Stats' && (
-            <motion.div
-              key="stats"
-              initial={{ opacity: 0, scale: 0.98 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 1.02 }}
-              className="space-y-12"
-            >
-              <div className="space-y-3">
-                <h2 className="text-5xl font-heading font-black tracking-tight text-gradient">Visual Insights</h2>
-                <p className="text-xl text-slate-400 font-medium">Deep dive into the architecture of today's trends.</p>
-              </div>
-
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-10">
-                {/* Language Stats */}
-                <div className="glass p-10 rounded-[2.5rem] space-y-8 border-white/5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-2xl font-heading font-bold flex items-center gap-3">
-                      <Code2 className="w-7 h-7 text-brand-primary" /> Language Dominance
-                    </h3>
-                    <div className="px-4 py-1.5 rounded-full bg-brand-primary/10 border border-brand-primary/20 text-brand-primary text-[10px] font-black uppercase">Top 10</div>
-                  </div>
-                  <div className="h-96 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={data?.insights?.topLanguages || []} margin={{ top: 20, right: 30, left: 0, bottom: 0 }}>
-                        <CartesianGrid strokeDasharray="8 8" stroke="#ffffff03" vertical={false} />
-                        <XAxis dataKey="language" stroke="#475569" fontSize={11} fontWeight={700} tickLine={false} axisLine={false} />
-                        <YAxis stroke="#475569" fontSize={11} fontWeight={700} tickLine={false} axisLine={false} />
-                        <Tooltip 
-                          contentStyle={{ backgroundColor: 'rgba(15, 23, 42, 0.9)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '20px', backdropFilter: 'blur(12px)', boxShadow: '0 20px 40px rgba(0,0,0,0.5)' }}
-                          itemStyle={{ fontWeight: 'bold' }}
-                          cursor={{ fill: 'rgba(255,255,255,0.02)' }}
-                        />
-                        <Bar dataKey="count" radius={[12, 12, 0, 0]} barSize={40}>
-                          {(data?.insights?.topLanguages || []).map((entry, index) => (
-                            <Cell key={`cell-${index}`} fill={getLangColor(entry.language)} />
-                          ))}
-                        </Bar>
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
-                </div>
-
-                {/* Growth Highlights */}
-                <div className="glass p-10 rounded-[2.5rem] space-y-8 border-white/5">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-2xl font-heading font-bold flex items-center gap-3">
-                      <TrendingUp className="w-7 h-7 text-emerald-500" /> Velocity Leaders
-                    </h3>
-                    <div className="px-4 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 text-[10px] font-black uppercase">Growth</div>
-                  </div>
-                  <div className="space-y-4">
-                    {repos.slice(0, 6).map((repo, i) => (
-                      <motion.div 
-                        initial={{ opacity: 0, x: 20 }}
-                        animate={{ opacity: 1, x: 0 }}
-                        transition={{ delay: i * 0.1 }}
-                        key={repo.name} 
-                        className="flex items-center justify-between p-6 bg-white/5 rounded-[1.5rem] hover:bg-white/[0.08] transition-all border border-transparent hover:border-white/5 group"
+                        <LayoutGrid className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setView('list')}
+                        aria-pressed={view === 'list'}
+                        aria-label="List view"
+                        className={`inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors ${
+                          view === 'list' ? 'bg-surface text-ink shadow-[inset_0_0_0_1px_var(--line-strong)]' : 'text-faint hover:text-muted'
+                        }`}
                       >
-                        <div className="flex items-center gap-5">
-                          <span className="text-3xl font-heading font-black text-slate-800 italic group-hover:text-brand-primary transition-colors">{(i+1).toString().padStart(2, '0')}</span>
-                          <div>
-                            <p className="font-bold text-base tracking-tight">{repo.name}</p>
-                            <p className="text-[10px] text-slate-500 font-black uppercase tracking-[0.1em]">{repo.language}</p>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 text-emerald-400 bg-emerald-500/10 px-4 py-2 rounded-2xl text-xs font-black border border-emerald-500/10">
-                          <TrendingUp className="w-3.5 h-3.5" /> {repo.starsToday}
-                        </div>
-                      </motion.div>
+                        <List className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="scrollbar-none mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5" role="group" aria-label="Filter by language">
+                    <button
+                      type="button"
+                      onClick={() => setLanguage('All')}
+                      aria-pressed={language === 'All'}
+                      className={`shrink-0 rounded-full border px-3 py-1 text-xs font-semibold whitespace-nowrap transition-colors ${
+                        language === 'All'
+                          ? 'border-transparent bg-btn text-btnink'
+                          : 'border-line bg-surface2 text-muted hover:text-ink'
+                      }`}
+                    >
+                      All · {int(repos.length)}
+                    </button>
+                    {languages.map(({ language: lang, count }) => (
+                      <button
+                        key={lang}
+                        type="button"
+                        onClick={() => setLanguage(lang)}
+                        aria-pressed={language === lang}
+                        className={`shrink-0 rounded-full border px-3 py-1 text-xs font-semibold whitespace-nowrap transition-colors ${
+                          language === lang
+                            ? 'border-transparent bg-btn text-btnink'
+                            : 'border-line bg-surface2 text-muted hover:text-ink'
+                        }`}
+                      >
+                        {lang} · {count}
+                      </button>
                     ))}
                   </div>
+
+                  <div className="mt-2 flex items-center justify-between text-xs text-faint">
+                    <span>
+                      {int(filtered.length)} {filtered.length === 1 ? 'repo' : 'repos'}
+                      {activeFilterCount > 0
+                        ? ` · ${activeFilterCount} filter${activeFilterCount === 1 ? '' : 's'} on`
+                        : ''}
+                    </span>
+                    {activeFilterCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={clearFilters}
+                        className="inline-flex items-center gap-1 font-semibold text-muted transition-colors hover:text-ink"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" /> Clear all
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-            </motion.div>
-          )}
 
-          {activeTab === 'Feed' && (
-            <motion.div
-              key="feed"
-              initial={{ opacity: 0, x: 20 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: -20 }}
-              className="space-y-12 max-w-4xl mx-auto"
-            >
-              <div className="space-y-3 pb-4">
-                <h2 className="text-5xl font-heading font-black tracking-tight text-gradient">Deployment Feed</h2>
-                <p className="text-xl text-slate-400 font-medium">Real-time updates and historical deployment events.</p>
-              </div>
-
-              <div className="relative space-y-8 before:absolute before:left-[1.75rem] before:top-4 before:bottom-4 before:w-px before:bg-white/10">
-                {feed.length > 0 ? (
-                  feed.map((item, i) => (
-                    <motion.div 
-                      key={item.id}
-                      initial={{ opacity: 0, scale: 0.95 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      transition={{ delay: i * 0.1 }}
-                      className="relative pl-16 group"
+                {filtered.length === 0 ? (
+                  <div className="mt-4 rounded-2xl border border-dashed border-line2 px-6 py-16 text-center">
+                    <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-surface2">
+                      <SearchX className="h-5.5 w-5.5 text-muted" aria-hidden="true" />
+                    </div>
+                    <h2 className="mt-3 text-lg font-bold tracking-tight">Nothing matches those filters</h2>
+                    <p className="mx-auto mt-1 max-w-sm text-sm text-muted">
+                      No trending repo fits the current search. Try a shorter query or a different language.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={clearFilters}
+                      className="mt-4 rounded-lg bg-btn px-4 py-2 text-sm font-bold text-btnink transition-opacity hover:opacity-85"
                     >
-                      {/* Timeline Node */}
-                      <div className="absolute left-0 top-1 w-14 h-14 flex items-center justify-center">
-                        <div className="w-10 h-10 rounded-2xl bg-[#0F172A] border-2 border-brand-primary/30 flex items-center justify-center group-hover:border-brand-primary group-hover:scale-110 transition-all z-10 shadow-lg shadow-black">
-                          {item.type === 'update' ? (
-                            <Bell className="w-5 h-5 text-brand-primary" />
-                          ) : (
-                            <Calendar className="w-5 h-5 text-brand-primary" />
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="glass-card p-8 rounded-[2rem] space-y-4">
-                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                          <h3 className="text-2xl font-bold tracking-tight">{item.title}</h3>
-                          <span className="text-xs font-black uppercase tracking-[0.2em] px-4 py-2 bg-white/5 rounded-full text-slate-500 border border-white/5">
-                            {new Date(item.date).toLocaleDateString(undefined, { 
-                              month: 'long', 
-                              day: 'numeric', 
-                              year: 'numeric',
-                              hour: '2-digit',
-                              minute: '2-digit'
-                            })}
-                          </span>
-                        </div>
-                        <p className="text-slate-400 leading-relaxed font-medium text-lg">
-                          {item.summary}
-                        </p>
-                        <div className="pt-2 flex items-center gap-3">
-                          <div className="h-1 w-12 bg-brand-primary/30 rounded-full" />
-                          <span className="text-[10px] font-black text-slate-600 uppercase tracking-widest">Autonomous Deployment System</span>
-                        </div>
-                      </div>
-                    </motion.div>
-                  ))
+                      Clear filters
+                    </button>
+                  </div>
+                ) : view === 'grid' ? (
+                  <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+                    {visible.map((repo, i) => (
+                      <RepoCard
+                        key={keyOf(repo)}
+                        repo={repo}
+                        rank={rankMap.get(keyOf(repo))}
+                        tracking={tracking}
+                        priority={i < 6}
+                        index={i}
+                        onOpen={openRepo}
+                      />
+                    ))}
+                  </div>
                 ) : (
-                  <div className="glass p-12 rounded-[2.5rem] border-dashed border-2 border-white/5 flex flex-col items-center justify-center text-center space-y-6">
-                    <div className="w-20 h-20 rounded-3xl bg-white/5 flex items-center justify-center">
-                      <Layers className="w-10 h-10 text-slate-600" />
-                    </div>
-                    <div className="space-y-2">
-                      <h3 className="text-2xl font-bold">Waiting for updates</h3>
-                      <p className="text-slate-500 font-medium max-w-sm">The deployment feed will start populating after the next scheduled automation run.</p>
-                    </div>
+                  <div className="mt-4 divide-y divide-line overflow-hidden rounded-2xl border border-line bg-surface">
+                    {visible.map((repo) => (
+                      <RepoListRow
+                        key={keyOf(repo)}
+                        repo={repo}
+                        rank={rankMap.get(keyOf(repo))}
+                        tracking={tracking}
+                        onOpen={openRepo}
+                      />
+                    ))}
                   </div>
                 )}
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+
+                <div ref={sentinelRef} className="h-px" aria-hidden="true" />
+                {filtered.length > visible.length ? (
+                  <div className="mt-6 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}
+                      className="rounded-lg border border-line bg-surface px-5 py-2.5 text-sm font-bold text-ink transition-colors hover:border-line2"
+                    >
+                      Show more repos
+                    </button>
+                    <p className="mt-2 text-xs text-faint">
+                      Showing {int(visible.length)} of {int(filtered.length)} — keep scrolling and more load automatically.
+                    </p>
+                  </div>
+                ) : filtered.length > PAGE_SIZE ? (
+                  <p className="mt-6 text-center text-xs text-faint">
+                    Showing all {int(filtered.length)} matching repos.
+                  </p>
+                ) : null}
+              </>
+            )}
+
+            {tab === 'stats' && (
+              <>
+                <div className="pt-8 pb-5">
+                  <h1 className="flex items-center gap-2.5 text-3xl font-extrabold tracking-tight sm:text-4xl">
+                    <TrendingUp className="h-8 w-8 text-accent" aria-hidden="true" />
+                    Stats
+                  </h1>
+                  <p className="mt-1.5 max-w-xl text-sm leading-relaxed text-muted sm:text-[15px]">
+                    The shape of today’s list — language mix, velocity leaders, and the longest-running
+                    repos on trending.
+                  </p>
+                </div>
+                <StatsView repos={repos} meta={meta} onOpen={openRepo} onLanguage={goToLanguage} />
+              </>
+            )}
+
+            {tab === 'feed' && (
+              <>
+                <div className="pt-8 pb-5">
+                  <h1 className="flex items-center gap-2.5 text-3xl font-extrabold tracking-tight sm:text-4xl">
+                    <Bell className="h-8 w-8 text-accent" aria-hidden="true" />
+                    Activity
+                  </h1>
+                  <p className="mt-1.5 max-w-xl text-sm leading-relaxed text-muted sm:text-[15px]">
+                    What each scheduled snapshot brought in.
+                  </p>
+                </div>
+
+                {feed.length ? (
+                  <ol className="max-w-3xl">
+                    {feed.map((item, i) => (
+                      <li key={item.id ?? i} className="flex gap-3.5">
+                        <div className="flex flex-col items-center">
+                          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-line bg-surface">
+                            <Bell className="h-4 w-4 text-accent" aria-hidden="true" />
+                          </span>
+                          {i < feed.length - 1 ? <span className="mt-1 w-px flex-1 bg-line" aria-hidden="true" /> : null}
+                        </div>
+                        <div className="mb-4 flex-1 rounded-2xl border border-line bg-surface p-4">
+                          <div className="flex flex-wrap items-baseline justify-between gap-2">
+                            <h2 className="text-[15px] font-bold tracking-tight">{item.title}</h2>
+                            <time dateTime={item.date} className="text-xs whitespace-nowrap text-faint">
+                              {fmtDate(item.date)} · {timeAgo(item.date, nowMs)}
+                            </time>
+                          </div>
+                          {item.summary ? <p className="mt-1 text-sm leading-relaxed text-muted">{item.summary}</p> : null}
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <div className="max-w-3xl rounded-2xl border border-dashed border-line2 px-6 py-14 text-center">
+                    <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-surface2">
+                      <Rss className="h-5.5 w-5.5 text-muted" aria-hidden="true" />
+                    </div>
+                    <h2 className="mt-3 text-lg font-bold tracking-tight">No activity recorded yet</h2>
+                    <p className="mx-auto mt-1 max-w-sm text-sm text-muted">
+                      Each scheduled update appends an entry here. The feed fills in as snapshots land.
+                    </p>
+                  </div>
+                )}
+              </>
+            )}
+          </>
+        )}
       </main>
 
-      <footer className="border-t border-white/5 py-20 px-6 relative overflow-hidden bg-brand-surface/30">
-        <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[80%] h-px bg-gradient-to-r from-transparent via-brand-primary/20 to-transparent" />
-        
-        <div className="max-w-7xl mx-auto grid grid-cols-1 md:grid-cols-4 gap-12">
-          <div className="md:col-span-2 space-y-6">
-            <div className="flex items-center gap-4">
-              <img src="./logo.png" alt="Logo" className="w-10 h-10" />
-              <span className="text-2xl font-heading font-black tracking-tighter text-gradient">Awesome Trends</span>
+      <footer className="border-t border-line">
+        <div className="mx-auto grid max-w-[1400px] gap-8 px-4 py-10 sm:px-6 md:grid-cols-3">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <img src="./logo.png" alt="" className="h-8 w-8 rounded-lg object-contain" />
+              <span className="text-base font-extrabold tracking-tight">
+                GitHub<span className="text-accent"> Pulse</span>
+              </span>
             </div>
-            <p className="text-slate-400 font-medium max-w-md leading-relaxed">
-              Tracking the exponential growth of open source software through automated signals, 
-              sentiment analysis, and historical trajectory.
+            <p className="mt-3 max-w-sm text-sm leading-relaxed text-muted">
+              One place to see what’s popping on GitHub: today’s fastest climbers, repos that just
+              landed on trending, and how long each one has been there.
             </p>
-            <div className="flex gap-4">
-               <a href="#" className="p-3 glass rounded-xl hover:bg-white/5 transition-all">
-                <Github className="w-5 h-5 text-slate-400" />
-               </a>
-               <a href="#" className="p-3 glass rounded-xl hover:bg-white/5 transition-all">
-                <Globe className="w-5 h-5 text-slate-400" />
-               </a>
+          </div>
+          <div>
+            <h3 className="text-sm font-bold tracking-tight">Explore</h3>
+            <div className="mt-3 flex flex-col items-start gap-2.5 text-sm">
+              {TABS.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setTab(t.id);
+                    window.scrollTo({ top: 0 });
+                  }}
+                  className="font-medium text-muted transition-colors hover:text-ink"
+                >
+                  {t.label === 'Trending' ? 'Trending now' : t.label === 'Stats' ? 'Stats' : 'Activity feed'}
+                </button>
+              ))}
             </div>
           </div>
-          
-          <div className="space-y-6">
-            <h4 className="text-xs font-black uppercase tracking-[0.2em] text-slate-500">Navigation</h4>
-            <div className="flex flex-col gap-4 text-sm font-bold text-slate-400">
-              <button onClick={() => setActiveTab('Trending')} className="text-left hover:text-brand-primary transition-colors">Trending Now</button>
-              <button onClick={() => setActiveTab('Stats')} className="text-left hover:text-brand-primary transition-colors">Visual Stats</button>
-              <button onClick={() => setActiveTab('Feed')} className="text-left hover:text-brand-primary transition-colors">Deployment Feed</button>
-            </div>
-          </div>
-
-          <div className="space-y-6">
-            <h4 className="text-xs font-black uppercase tracking-[0.2em] text-slate-500">About</h4>
-            <div className="space-y-1">
-              <p className="text-sm font-bold text-slate-400">© 2026 Furkan Köykıran</p>
-              <p className="text-xs text-slate-600 font-bold uppercase tracking-widest">Built with Modern Stack</p>
+          <div>
+            <h3 className="text-sm font-bold tracking-tight">About</h3>
+            <p className="mt-3 text-sm leading-relaxed text-muted">
+              A fork of{' '}
+              <a href={UPSTREAM_REPO} target="_blank" rel="noopener noreferrer" className="font-semibold text-ink underline decoration-line2 underline-offset-4 hover:decoration-ink">
+                furkankoykiran/awesome-trending-repos
+              </a>{' '}
+              — original concept, scraper pipeline, and MIT license by Furkan Köykıran. This fork adds
+              the interface overhaul, trending-tenure tracking, and per-repo enrichment.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1.5 text-sm">
+              <a href={THIS_REPO} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 font-medium text-muted transition-colors hover:text-ink">
+                <Github className="h-4 w-4" aria-hidden="true" /> Source code
+              </a>
+              <a href="https://github.com/trending" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 font-medium text-muted transition-colors hover:text-ink">
+                <Flame className="h-4 w-4" aria-hidden="true" /> github.com/trending
+              </a>
             </div>
           </div>
         </div>
+        <div className="border-t border-line">
+          <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-2 px-4 py-4 text-xs text-faint sm:px-6">
+            <span>MIT · Original © Furkan Köykıran · Data refreshed automatically from GitHub Trending</span>
+            {data?.date ? <span>Last snapshot {timeAgo(data.date, nowMs)}</span> : null}
+          </div>
+        </div>
       </footer>
+
+      {selectedRepo ? (
+        <RepoDrawer
+          repo={selectedRepo}
+          rank={rankMap.get(keyOf(selectedRepo))}
+          tracking={tracking}
+          onClose={() => setSelectedKey(null)}
+        />
+      ) : null}
     </div>
   );
 };

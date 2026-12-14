@@ -63,7 +63,7 @@ export function generateInsights(repos) {
   const topLanguages = Array.from(langCounts.entries())
     .map(([language, count]) => ({ language, count }))
     .sort((a, b) => b.count - a.count)
-    .slice(0, 5);
+    .slice(0, 10);
 
   return {
     risingStar: { owner: risingStar.owner, name: risingStar.name, growth: risingStar.growth || 0 },

@@ -9,9 +9,19 @@ services:
       - "8080:80"
     environment:
       - VITE_BASE=/
-      # Read from .env, never committed. A GitHub PAT is only needed to lift the
-      # 60/hr anonymous limit: the README image pass spends two API calls per repo,
-      # so an anonymous run cannot get through a full snapshot.
+      # Read from .env, never committed. A GitHub PAT is needed to lift the
+      # 60/hr anonymous limit: the enrichment pass spends API calls per repo
+      # (meta + README screenshot for anything new), so an anonymous run
+      # cannot get through a full snapshot.
       - GITHUB_TOKEN=${GITHUB_TOKEN:?set GITHUB_TOKEN in .env - see README}
       - UPDATE_INTERVAL=6h
+    volumes:
+      # Persists the daily snapshots that power the "trending since / days
+      # on trend" display across container recreates. A named volume is
+      # seeded from the image's /app/.data on first use, so the baked-in
+      # history is kept and then appended to by the updater every 6h.
+      - gh-trend-data:/app/.data
     restart: unless-stopped
+
+volumes:
+  gh-trend-data:

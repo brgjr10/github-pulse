@@ -11,7 +11,8 @@ import { promises as fs } from 'fs';
 import { resolve } from 'path';
 import { fetchTrendingWithEnrichment } from './data-sources/github-trending.js';
 import { searchTrendingRepos as searchGitHubTrending } from './data-sources/github-search.js';
-import { fetchReadmeImage } from './data-sources/github-enrich.js';
+import { fetchReadmeImage, fetchRepoMeta } from './data-sources/github-enrich.js';
+import { buildTenureIndex, attachTenure, droppedOff, snapshotDateFromFilename, daysBetween } from './tenure.js';
 import * as utils from './utils.js';
 import { CONFIG, TRENDING_LANGUAGES } from './config.js';
 
@@ -46,15 +47,35 @@ async function writeJsonAtomic(filePath, data) {
  * flush; only the readmeImage fields fill in over time, which the frontend
  * already handles by not drawing a slot for a repo that has none yet.
  */
-async function publishSnapshot(repos, now) {
+async function publishSnapshot(repos, now, extraMeta = {}) {
   const insights = utils.generateInsights(repos);
+  const fastest = repos.reduce(
+    (max, repo) => ((repo.starsToday || 0) > (max?.starsToday || 0) ? repo : max),
+    null
+  );
+  const longest = repos.reduce(
+    (max, repo) => ((repo.appearances || 0) > (max?.appearances || 0) ? repo : max),
+    null
+  );
   const snapshot = {
     date: now.toISOString(),
+    meta: {
+      generatedAt: now.toISOString(),
+      ...extraMeta
+    },
     repos,
     insights: {
       risingStar: insights.risingStar,
       topLanguages: insights.topLanguages,
-      totalStars: insights.totalStars
+      totalStars: insights.totalStars,
+      totalStarsToday: repos.reduce((sum, repo) => sum + (repo.starsToday || 0), 0),
+      newToday: repos.filter((repo) => repo.isNew).length,
+      fastestToday: fastest
+        ? { owner: fastest.owner, name: fastest.name, starsToday: fastest.starsToday || 0 }
+        : null,
+      longestTrending: longest
+        ? { owner: longest.owner, name: longest.name, appearances: longest.appearances || 1 }
+        : null
     }
   };
   await writeJsonAtomic(TRENDING_JSON, snapshot);
@@ -78,7 +99,7 @@ async function updateFeed(snapshot) {
       id: Date.now().toString(),
       date: snapshot.date,
       title: `Daily Update: ${snapshot.repos.length} repos curated`,
-      summary: `Top languages today: ${snapshot.insights.topLanguages.map(l => l.language).join(', ')}. Rising star: ${snapshot.insights.risingStar.name}.`,
+      summary: `${snapshot.insights.newToday || 0} new today · Fastest: ${snapshot.insights.fastestToday?.name || '—'} (+${snapshot.insights.fastestToday?.starsToday || 0} stars) · Top languages: ${snapshot.insights.topLanguages.map(l => l.language).join(', ')}.`,
       type: 'update'
     };
 
@@ -142,6 +163,51 @@ async function saveSnapshot(repos, date) {
 }
 
 /**
+ * Load daily snapshot files for tenure derivation.
+ *
+ * Reads at most the last TENURE_MAX_FILES daily files. Today's file is
+ * excluded when present (the 6h Docker loop saves one per run, and counting
+ * it would double-count today). Entries are trimmed to the fields tenure
+ * and image-seeding need, so a year of history parses in well under a second.
+ */
+const TENURE_MAX_FILES = 365;
+
+async function loadSnapshotFiles(excludeDate) {
+  try {
+    const files = (await fs.readdir(SNAPSHOT_DIR))
+      .filter((file) => snapshotDateFromFilename(file) && snapshotDateFromFilename(file) !== excludeDate)
+      .sort()
+      .slice(-TENURE_MAX_FILES);
+
+    const snapshots = [];
+    for (const file of files) {
+      try {
+        const parsed = JSON.parse(await fs.readFile(resolve(SNAPSHOT_DIR, file), 'utf-8'));
+        if (!Array.isArray(parsed)) continue;
+        snapshots.push({
+          date: snapshotDateFromFilename(file),
+          repos: parsed
+            .filter((r) => r && r.owner && r.name)
+            .map((r) => ({
+              owner: r.owner,
+              name: r.name,
+              stars: typeof r.stars === 'number' ? r.stars : null,
+              rank: typeof r.rank === 'number' ? r.rank : undefined,
+              language: r.language || null,
+              readmeImage: r.readmeImage || null
+            }))
+        });
+      } catch {
+        // One corrupt snapshot must not sink the whole run.
+      }
+    }
+    return snapshots;
+  } catch {
+    return [];
+  }
+}
+
+/**
  * Load snapshot for a specific date
  */
 async function loadSnapshot(date) {
@@ -156,20 +222,23 @@ async function loadSnapshot(date) {
 }
 
 /**
- * Clean up old snapshots
+ * Clean up old snapshots.
+ *
+ * Retention is by the date in the filename, not the file mtime: a fresh
+ * clone or Docker build stamps history files with a new mtime, so mtime
+ * cleanup either never fires (CI) or wipes the seeded history on first run
+ * (Docker). 400 days keeps a year+ of tenure context while bounding growth.
  */
 async function cleanupOldSnapshots() {
   try {
     const files = await fs.readdir(SNAPSHOT_DIR);
-    const now = new Date();
+    const todayStr = new Date().toISOString().split('T')[0];
 
     for (const file of files) {
-      const filepath = resolve(SNAPSHOT_DIR, file);
-      const stats = await fs.stat(filepath);
-      const daysSinceModified = (now - stats.mtime) / (1000 * 60 * 60 * 24);
-
-      if (daysSinceModified > CONFIG.historyDays) {
-        await fs.unlink(filepath);
+      const date = snapshotDateFromFilename(file);
+      if (!date) continue;
+      if (daysBetween(date, todayStr) > 400) {
+        await fs.unlink(resolve(SNAPSHOT_DIR, file));
       }
     }
   } catch (error) {
@@ -200,6 +269,30 @@ async function main() {
     console.log('📂 Loading historical data...');
     const history = await loadHistory();
     const previousSnapshot = history.snapshots[0] || null;
+
+    // Tenure index from the daily snapshot files (first-seen dates, streaks,
+    // rank movement). Today's own file is excluded — see loadSnapshotFiles.
+    const todayStr = now.toISOString().split('T')[0];
+    const snapshotFiles = await loadSnapshotFiles(todayStr);
+    const tenureIndex = buildTenureIndex(snapshotFiles);
+
+    // Latest known README screenshot per repo, for reuse below.
+    const prevImageByKey = new Map();
+    for (const snap of [...snapshotFiles].reverse()) {
+      for (const r of snap.repos) {
+        const k = `${r.owner}/${r.name}`;
+        if (r.readmeImage && !prevImageByKey.has(k)) prevImageByKey.set(k, r.readmeImage);
+      }
+    }
+    if (previousSnapshot) {
+      for (const r of previousSnapshot.repos || []) {
+        const k = `${r.owner}/${r.name}`;
+        if (r.readmeImage && !prevImageByKey.has(k)) prevImageByKey.set(k, r.readmeImage);
+      }
+    }
+    if (snapshotFiles.length) {
+      console.log(`  ℹ️ Tenure window: ${snapshotFiles.length} daily snapshots since ${snapshotFiles[0].date}\n`);
+    }
 
     if (previousSnapshot) {
       const lastUpdate = new Date(previousSnapshot.date);
@@ -311,40 +404,95 @@ async function main() {
     repos = repos.slice(0, CONFIG.maxRepos);
     console.log(`  ✅ Retained ${repos.length} repositories\n`);
 
-    // Publish the full repo list before touching any README. The image pass is
-    // the slow part of a run, and waiting for even the first batch to leave the
-    // site on its previous snapshot. This puts every card up immediately with no
-    // screenshots, and the flushes inside the image loop fill the photos in live.
-    await publishSnapshot(repos, now);
+    // Tenure: first-seen date, appearances, streak and rank movement from
+    // the daily snapshot files. Attached before the first publish so even
+    // the pre-enrichment snapshot already carries it.
+    attachTenure(repos, tenureIndex, todayStr);
+    const snapshotMeta = {
+      historyFrom: snapshotFiles.length ? snapshotFiles[0].date : todayStr,
+      snapshotsTracked: snapshotFiles.length,
+      droppedOff: droppedOff(tenureIndex, repos)
+    };
+    console.log(`  🗓️ Tenure attached (${repos.filter((r) => r.isNew).length} new today)\n`);
 
-    // Step 5.5: Fetch README images for each repo
-    console.log('🖼️ Fetching README images...');
-    let imageCount = 0;
-    const batchSize = CONFIG.readmeImageBatchSize || 5;
-    const delayMs = CONFIG.readmeImageDelayMs || 800;
-    for (let i = 0; i < repos.length; i += batchSize) {
-      const batch = repos.slice(i, i + batchSize);
-      for (const repo of batch) {
-        try {
-          const imageUrl = await fetchReadmeImage(repo.owner, repo.name);
-          if (imageUrl) {
-            repo.readmeImage = imageUrl;
-            imageCount++;
-          }
-        } catch (error) {
-          console.warn(`  ⚠️ Failed for ${repo.owner}/${repo.name}: ${error.message}`);
-        }
+    // Reuse README screenshots found in previous snapshots. Most repos on
+    // today's list were on yesterday's, so this removes the bulk of the
+    // image-pass API calls and keeps screenshots stable between runs.
+    let reusedImages = 0;
+    for (const repo of repos) {
+      const cached = prevImageByKey.get(`${repo.owner}/${repo.name}`);
+      if (!repo.readmeImage && cached) {
+        repo.readmeImage = cached;
+        reusedImages++;
       }
-      const processed = Math.min(i + batchSize, repos.length);
-      console.log(`  📦 ${processed}/${repos.length} READMEs checked...`);
-      // Publish what has been collected so far. This is what makes the
-      // screenshots appear progressively rather than all at once at the end.
-      await publishSnapshot(repos, now);
-      if (i + batchSize < repos.length) {
+    }
+    if (reusedImages) {
+      console.log(`  🖼️ Reused ${reusedImages} README images from previous snapshots\n`);
+    }
+
+    // Publish the full repo list before enrichment. The enrichment pass is
+    // the slow part of a run, and waiting for it would leave the site on its
+    // previous snapshot. This puts every card up immediately, and the
+    // flushes inside the enrichment loop fill meta + photos in live.
+    await publishSnapshot(repos, now, snapshotMeta);
+
+    // Step 5.5: Enrichment — repo meta (createdAt, topics, issues, license,
+    // exact fork counts...) plus README screenshots for whatever is still
+    // missing. Search-sourced repos already carry createdAt from the API
+    // payload and skip the meta call. Batched, throttled, and published
+    // after every batch so visitors see cards fill in progressively.
+    console.log('✨ Enriching repositories (meta + README images)...');
+    const toEnrich = repos.filter((repo) => !repo.createdAt || !repo.readmeImage);
+    let metaCount = 0;
+    let imageCount = 0;
+    const batchSize = 6;
+    const delayMs = 600;
+    for (let i = 0; i < toEnrich.length; i += batchSize) {
+      const batch = toEnrich.slice(i, i + batchSize);
+      await Promise.allSettled(batch.map(async (repo) => {
+        if (!repo.createdAt) {
+          try {
+            const meta = await fetchRepoMeta(repo.owner, repo.name);
+            if (meta) {
+              repo.createdAt = meta.createdAt;
+              repo.pushedAt = meta.pushedAt;
+              repo.updatedAt = meta.updatedAt;
+              repo.openIssues = meta.openIssues;
+              repo.watchers = meta.watchers;
+              repo.sizeKb = meta.sizeKb;
+              repo.license = meta.license;
+              repo.homepage = meta.homepage;
+              repo.isArchived = meta.isArchived;
+              repo.isFork = meta.isFork;
+              repo.defaultBranch = meta.defaultBranch;
+              repo.topics = meta.topics;
+              if (typeof meta.exactStars === 'number') repo.stars = meta.exactStars;
+              if (typeof meta.exactForks === 'number') repo.forks = meta.exactForks;
+              metaCount++;
+            }
+          } catch (error) {
+            console.warn(`  ⚠️ Meta failed for ${repo.owner}/${repo.name}: ${error.message}`);
+          }
+        }
+        if (!repo.readmeImage) {
+          try {
+            const imageUrl = await fetchReadmeImage(repo.owner, repo.name, { defaultBranch: repo.defaultBranch });
+            if (imageUrl) {
+              repo.readmeImage = imageUrl;
+              imageCount++;
+            }
+          } catch (error) {
+            console.warn(`  ⚠️ README image failed for ${repo.owner}/${repo.name}: ${error.message}`);
+          }
+        }
+      }));
+      console.log(`  📦 ${Math.min(i + batchSize, toEnrich.length)}/${toEnrich.length} enriched...`);
+      await publishSnapshot(repos, now, snapshotMeta);
+      if (i + batchSize < toEnrich.length) {
         await new Promise(resolve => setTimeout(resolve, delayMs));
       }
     }
-    console.log(`  ✅ README images fetched: ${imageCount}/${repos.length}\n`);
+    console.log(`  ✅ Enriched ${metaCount} with meta, ${imageCount} new README images (${reusedImages} reused)\n`);
 
     // Step 7: Compare with historical data
     let historicalComparison = null;
@@ -363,7 +511,7 @@ async function main() {
 
     // Step 9: Save snapshot
     console.log('💾 Saving snapshot...');
-    const snapshot = await publishSnapshot(repos, now);
+    const snapshot = await publishSnapshot(repos, now, snapshotMeta);
     await saveSnapshot(repos, now);
 
     // Update history
