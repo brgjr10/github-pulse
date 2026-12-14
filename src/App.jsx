@@ -49,6 +49,52 @@ const getLangColor = (lang) => {
   return colors[lang] || '#94a3b8';
 };
 
+/**
+ * README screenshot for one repo card.
+ *
+ * The card grid never waits on images. This slot paints the moment its own file
+ * arrives instead of holding the page for the whole batch, so a slow or dead
+ * README image costs one tile rather than the whole view.
+ *
+ * Three details carry that:
+ * - The slot is reserved up front (aspect-video + surface), so a late image does
+ *   not reflow the grid around it.
+ * - `loading="lazy"` keeps off-screen screenshots from competing for bandwidth
+ *   with the ones actually above the fold, and the first row asks for high
+ *   priority so the visible tiles win the race.
+ * - `onError` collapses the slot. Hiding only the <img> would leave the reserved
+ *   frame behind as a permanent empty rectangle for any repo whose image 404s.
+ */
+const RepoScreenshot = ({ repo, priority }) => {
+  const [status, setStatus] = useState('loading');
+
+  // Collapse the whole slot, not just the <img>. Returning null here is what
+  // removes the reserved frame; hiding only the image would leave an empty
+  // grey rectangle behind for every repo whose image 404s.
+  if (!repo.readmeImage || status === 'error') return null;
+
+  return (
+    <div className="relative aspect-video overflow-hidden rounded-xl border border-white/5 bg-white/5">
+      {status === 'loading' && (
+        <div className="absolute inset-0 animate-pulse bg-white/5" aria-hidden="true" />
+      )}
+
+      <img
+        src={repo.readmeImage}
+        alt={`${repo.name} screenshot`}
+        className={`h-full w-full object-cover transition-opacity duration-500 ${
+          status === 'ready' ? 'opacity-100' : 'opacity-0'
+        }`}
+        loading="lazy"
+        decoding="async"
+        fetchPriority={priority ? 'high' : 'auto'}
+        onLoad={() => setStatus('ready')}
+        onError={() => setStatus('error')}
+      />
+    </div>
+  );
+};
+
 const App = () => {
   const [data, setData] = useState(null);
   const [feed, setFeed] = useState([]);
@@ -184,6 +230,11 @@ const App = () => {
                     Discover tomorrow's breakout projects today. Real-time insights, 
                     growth tracking, and historical data served in a premium experience.
                   </p>
+                  {data?.date && (
+                    <p className="text-xs text-slate-500 font-semibold">
+                      Last updated: {new Date(data.date).toLocaleString()}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -223,13 +274,19 @@ const App = () => {
                     key={`${repo.owner}/${repo.name}`}
                     initial={{ opacity: 0, y: 30 }}
                     animate={{ opacity: 1, y: 0 }}
-                    transition={{ delay: idx * 0.03, type: "spring", stiffness: 100 }}
+                    // Cap the stagger. At 100 repos an uncapped idx * 0.03 delays the
+                    // last card by 3s, which reads as a hang; 12 keeps the cascade
+                    // without making the tail wait on a count that keeps growing.
+                    transition={{ delay: Math.min(idx, 12) * 0.03, type: "spring", stiffness: 100 }}
                     className="glass-card p-8 rounded-[2rem] flex flex-col justify-between group h-full relative overflow-hidden"
                   >
                     {/* Hover Effect Light */}
                     <div className="absolute top-0 right-0 w-32 h-32 bg-brand-primary/10 blur-[60px] opacity-0 group-hover:opacity-100 transition-opacity" />
                     
                     <div className="space-y-6 relative z-10">
+                      {/* README Image */}
+                      <RepoScreenshot repo={repo} priority={idx < 6} />
+
                       <div className="flex items-center justify-between">
                         <div className="flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-white/5 border border-white/5">
                           <div 

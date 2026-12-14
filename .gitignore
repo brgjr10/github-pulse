@@ -1,5 +1,8 @@
 node_modules/
 
+# Local secrets (GITHUB_TOKEN for the Docker update run)
+.env
+
 # OS files
 .DS_Store
 Thumbs.db

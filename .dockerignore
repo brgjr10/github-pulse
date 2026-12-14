@@ -1,0 +1,9 @@
+node_modules
+.data
+dist
+.git
+.github
+.env
+*.md
+.DS_Store
+npm-debug.log*

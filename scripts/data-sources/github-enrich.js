@@ -238,6 +238,174 @@ export async function batchEnrichRepositories(repos, options = {}) {
 }
 
 /**
+ * Fetch README content and extract the first image URL
+ * @param {string} owner - Repository owner
+ * @param {string} repo - Repository name
+ * @returns {Promise<string|null>} First image URL from README or null
+ */
+export async function fetchReadmeImage(owner, repo) {
+  const octokit = getOctokit();
+
+  try {
+    const response = await octokit.rest.repos.getReadme({
+      owner,
+      repo,
+      mediaType: {
+        format: 'raw'
+      }
+    });
+
+    const readmeContent = response.data;
+
+    // Collect ALL images from the README (markdown + HTML)
+    const images = [];
+
+    // Markdown images: ![alt](url)
+    const mdRegex = /!\[([^\]]*)\]\(([^)]+)\)/g;
+    let mdMatch;
+    while ((mdMatch = mdRegex.exec(readmeContent)) !== null) {
+      images.push({
+        url: mdMatch[2].trim(),
+        alt: mdMatch[1].trim().toLowerCase(),
+        width: null
+      });
+    }
+
+    // HTML img tags: <img src="..." alt="..." data-canonical-src="..." width="..." height="..." />
+    const htmlRegex = /<img[^>]+src="([^"]+)"[^>]*>/gi;
+    let htmlMatch;
+    while ((htmlMatch = htmlRegex.exec(readmeContent)) !== null) {
+      const tag = htmlMatch[0];
+      const src = htmlMatch[1].trim();
+      const altMatch = tag.match(/alt="([^"]*)"/i);
+      const widthMatch = tag.match(/width="(\d+)"/i);
+      const heightMatch = tag.match(/height="(\d+)"/i);
+      const canonicalMatch = tag.match(/data-canonical-src="([^"]+)"/i);
+      images.push({
+        url: src,
+        alt: altMatch ? altMatch[1].trim().toLowerCase() : '',
+        width: widthMatch ? parseInt(widthMatch[1], 10) : null,
+        height: heightMatch ? parseInt(heightMatch[1], 10) : null,
+        canonical: canonicalMatch ? canonicalMatch[1].trim().toLowerCase() : null
+      });
+    }
+
+    if (images.length === 0) return null;
+
+    // Score each image — higher is better
+    const scored = images.map(img => {
+      const urlLower = img.url.toLowerCase();
+      const canonicalLower = (img.canonical || '').toLowerCase();
+      const altLower = (img.alt || '').toLowerCase();
+      let score = 0;
+      let isBadge = false;
+      let isLogo = false;
+
+      // Badges — always exclude (check URL + canonical + alt)
+      const badgeUrlPattern = /shields\.io|badge|img\.shields|github\.com\/badges|compat\.svg|coverage|ci-status|\/actions\/workflows|badge\.svg|github\.com\/[^/]+\/[^/]+\/workflows|sponsor|partner|\/uploads\/sponsors?|avatars\.githubusercontent\.com|avatars\.github\.com/i;
+      if (badgeUrlPattern.test(urlLower) || badgeUrlPattern.test(canonicalLower)) {
+        isBadge = true;
+      }
+      // Alt text badge indicators
+      if (/badge|shields|stars|forks|downloads|version|ci|build|coverage|license|npm|pypi|python|rust|go\b|java\b|partner|sponsors?|sponsor|data-sync|crawl4ai|avatar/i.test(altLower)) {
+        isBadge = true;
+      }
+      // Short alt text (1-3 chars) is usually a badge label like "CI", "JS", "TS"
+      if (altLower.length > 0 && altLower.length <= 3) {
+        isBadge = true;
+      }
+
+      // Logos — fallback only
+      if (/logo|icon|favicon|avatar/i.test(urlLower) ||
+          /logo|icon|favicon|avatar/i.test(altLower)) {
+        isLogo = true;
+      }
+
+      // Screenshots / demos — preferred
+      if (/screenshot|screen-?shot|demo|preview|snapshot|ui|interface|dashboard|app-?shot|hero|feature-wall|poster/i.test(urlLower) ||
+          /screenshot|demo|preview|snapshot|ui|interface|dashboard|hero|feature-wall|poster/i.test(altLower)) {
+        score += 100;
+      }
+
+      // GIFs are usually screenshots/animations, not badges
+      if (/\.gif/i.test(urlLower)) {
+        score += 80;
+      }
+
+// Larger images (from width attr) are more likely screenshots
+      if (img.width && img.width >= 400) {
+        score += 50;
+      } else if (img.width && img.width < 200) {
+        score -= 30;
+      }
+
+      // Small fixed height (e.g., sponsor badges with height="40") — penalize
+      if (img.height && img.height <= 60) {
+        score -= 30;
+      }
+
+      // PNG/JPG/GIF/WEBP are real image assets
+      if (/\.(png|jpe?g|gif|webp)$/i.test(urlLower)) {
+        score += 10;
+      }
+
+      // Penalize SVG — almost always badges or logos
+      if (/\.svg/i.test(urlLower)) {
+        score -= 50;
+      }
+
+      // Penalize common logo/icon paths
+      if (/\/(logo|icon|favicon|avatar)/i.test(urlLower)) {
+        isLogo = true;
+      }
+
+      return { ...img, score, isBadge, isLogo };
+    })
+    .filter(img => !img.isBadge) // never badges
+    .sort((a, b) => b.score - a.score);
+
+    if (scored.length === 0) return null;
+
+    // Pick the best candidate. Logos are a fallback only: plenty of READMEs lead
+    // with a logo or banner and nothing better, but a real screenshot should always
+    // win when the repo has one.
+    const withoutLogos = scored.filter(img => !img.isLogo);
+    const best = (withoutLogos.length > 0 ? withoutLogos : scored)[0];
+
+    // Resolve relative URLs against the repo's default branch
+    let imageUrl = best.url;
+    if (!/^https?:\/\//i.test(imageUrl) && !/^\/\//i.test(imageUrl)) {
+      const repoResponse = await octokit.rest.repos.get({ owner, repo });
+      const branch = repoResponse.data.default_branch || 'main';
+      const cleanPath = imageUrl.replace(/^\.\//, '');
+      imageUrl = `https://raw.githubusercontent.com/${owner}/${repo}/refs/heads/${branch}/${cleanPath}`;
+    }
+
+    return imageUrl;
+  } catch (error) {
+    if (error.status === 403 || error.status === 429) {
+      const retryAfter = error.headers?.['retry-after'] || 5;
+      const waitMs = Math.min(parseInt(retryAfter, 10) * 1000, 60000);
+      console.warn(`  ⚠️ Rate limited (${error.status}) for ${owner}/${repo}, waiting ${waitMs/1000}s...`);
+      await new Promise(resolve => setTimeout(resolve, waitMs));
+      // Retry once after backoff
+      try {
+        return await fetchReadmeImage(owner, repo);
+      } catch {
+        return null;
+      }
+    }
+    // 404 only means the repo has no README, which is normal. Everything else is
+    // a genuine failure and used to be swallowed here, which is why a dead
+    // GITHUB_TOKEN produced "0 images" with no error anywhere in the log.
+    if (error.status !== 404) {
+      console.warn(`  ⚠️ ${error.status || 'ERR'} on README for ${owner}/${repo}: ${error.message}`);
+    }
+    return null;
+  }
+}
+
+/**
  * Quick enrichment for missing languages only
  * @param {Array} repos - Array of repository objects
  * @returns {Promise<Array>} Repositories with filled languages

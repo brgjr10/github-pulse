@@ -11,6 +11,7 @@ import { promises as fs } from 'fs';
 import { resolve } from 'path';
 import { fetchTrendingWithEnrichment } from './data-sources/github-trending.js';
 import { searchTrendingRepos as searchGitHubTrending } from './data-sources/github-search.js';
+import { fetchReadmeImage } from './data-sources/github-enrich.js';
 import * as utils from './utils.js';
 import { CONFIG, TRENDING_LANGUAGES } from './config.js';
 
@@ -21,6 +22,44 @@ const SNAPSHOT_DIR = resolve(DATA_DIR, 'snapshots');
 const PUBLIC_DATA_DIR = resolve('public', 'data');
 const TRENDING_JSON = resolve(PUBLIC_DATA_DIR, 'trending.json');
 const FEED_JSON = resolve(PUBLIC_DATA_DIR, 'feed.json');
+
+/**
+ * Write a data file so readers never see a half-written one.
+ *
+ * nginx serves these directly while an update runs, and a plain writeFile leaves
+ * a window where a client can fetch a truncated file and blow up on JSON.parse.
+ * Writing to a sibling temp file and renaming is atomic on the same filesystem,
+ * so a request either sees the whole old snapshot or the whole new one.
+ */
+async function writeJsonAtomic(filePath, data) {
+  const tempPath = `${filePath}.tmp`;
+  await fs.writeFile(tempPath, JSON.stringify(data, null, 2), 'utf-8');
+  await fs.rename(tempPath, filePath);
+}
+
+/**
+ * Build and publish the snapshot the frontend reads.
+ *
+ * Called repeatedly while README images are still resolving so cards appear as
+ * each screenshot lands, instead of the site sitting on a stale snapshot with no
+ * images until the very end of the run. The repo list is complete from the first
+ * flush; only the readmeImage fields fill in over time, which the frontend
+ * already handles by not drawing a slot for a repo that has none yet.
+ */
+async function publishSnapshot(repos, now) {
+  const insights = utils.generateInsights(repos);
+  const snapshot = {
+    date: now.toISOString(),
+    repos,
+    insights: {
+      risingStar: insights.risingStar,
+      topLanguages: insights.topLanguages,
+      totalStars: insights.totalStars
+    }
+  };
+  await writeJsonAtomic(TRENDING_JSON, snapshot);
+  return snapshot;
+}
 
 /**
  * Update deployment feed
@@ -47,7 +86,7 @@ async function updateFeed(snapshot) {
     // Keep last 20 entries
     feed = feed.slice(0, 20);
     
-    await fs.writeFile(FEED_JSON, JSON.stringify(feed, null, 2), 'utf-8');
+    await writeJsonAtomic(FEED_JSON, feed);
   } catch (error) {
     console.warn('  ⚠️ Could not update feed:', error.message);
   }
@@ -272,6 +311,41 @@ async function main() {
     repos = repos.slice(0, CONFIG.maxRepos);
     console.log(`  ✅ Retained ${repos.length} repositories\n`);
 
+    // Publish the full repo list before touching any README. The image pass is
+    // the slow part of a run, and waiting for even the first batch to leave the
+    // site on its previous snapshot. This puts every card up immediately with no
+    // screenshots, and the flushes inside the image loop fill the photos in live.
+    await publishSnapshot(repos, now);
+
+    // Step 5.5: Fetch README images for each repo
+    console.log('🖼️ Fetching README images...');
+    let imageCount = 0;
+    const batchSize = CONFIG.readmeImageBatchSize || 5;
+    const delayMs = CONFIG.readmeImageDelayMs || 800;
+    for (let i = 0; i < repos.length; i += batchSize) {
+      const batch = repos.slice(i, i + batchSize);
+      for (const repo of batch) {
+        try {
+          const imageUrl = await fetchReadmeImage(repo.owner, repo.name);
+          if (imageUrl) {
+            repo.readmeImage = imageUrl;
+            imageCount++;
+          }
+        } catch (error) {
+          console.warn(`  ⚠️ Failed for ${repo.owner}/${repo.name}: ${error.message}`);
+        }
+      }
+      const processed = Math.min(i + batchSize, repos.length);
+      console.log(`  📦 ${processed}/${repos.length} READMEs checked...`);
+      // Publish what has been collected so far. This is what makes the
+      // screenshots appear progressively rather than all at once at the end.
+      await publishSnapshot(repos, now);
+      if (i + batchSize < repos.length) {
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+    }
+    console.log(`  ✅ README images fetched: ${imageCount}/${repos.length}\n`);
+
     // Step 7: Compare with historical data
     let historicalComparison = null;
     let trendAnalysis = null;
@@ -289,15 +363,7 @@ async function main() {
 
     // Step 9: Save snapshot
     console.log('💾 Saving snapshot...');
-    const snapshot = {
-      date: now.toISOString(),
-      repos,
-      insights: {
-        risingStar: insights.risingStar,
-        topLanguages: insights.topLanguages,
-        totalStars: insights.totalStars
-      }
-    };
+    const snapshot = await publishSnapshot(repos, now);
     await saveSnapshot(repos, now);
 
     // Update history
@@ -309,9 +375,8 @@ async function main() {
     await saveHistory(history);
     await cleanupOldSnapshots();
     
-    // Save for frontend
+    // Save for frontend (the snapshot was already published above)
     console.log('🌐 Saving public data for frontend...');
-    await fs.writeFile(TRENDING_JSON, JSON.stringify(snapshot, null, 2), 'utf-8');
     await updateFeed(snapshot);
     
     console.log('  ✅ Snapshot saved\n');

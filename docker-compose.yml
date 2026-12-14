@@ -1,0 +1,17 @@
+services:
+  gh-trend:
+    build:
+      context: .
+      args:
+        VITE_BASE: /
+    container_name: gh-trend
+    ports:
+      - "8080:80"
+    environment:
+      - VITE_BASE=/
+      # Read from .env, never committed. A GitHub PAT is only needed to lift the
+      # 60/hr anonymous limit: the README image pass spends two API calls per repo,
+      # so an anonymous run cannot get through a full snapshot.
+      - GITHUB_TOKEN=${GITHUB_TOKEN:?set GITHUB_TOKEN in .env - see README}
+      - UPDATE_INTERVAL=6h
+    restart: unless-stopped

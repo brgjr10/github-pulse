@@ -60,7 +60,10 @@ export const LANGUAGE_COLORS = {
  */
 export const CONFIG = {
   // Data collection settings
-  maxRepos: 25,  // Top 25 repos is enough - cleaner and faster
+  // Effectively no limit. The trending scrape tops out around 257 repos and the
+  // language filter leaves ~209, so this never truncates; it stays a number
+  // rather than Infinity because several call sites slice and log against it.
+  maxRepos: 500,
   historyDays: 7,
   fallbackToSearch: true,
   filterLanguages: true,
@@ -77,6 +80,10 @@ export const CONFIG = {
   apiBatchSize: 10,
   apiDelayMs: 1000,
   apiMaxRetries: 3,
+
+  // README image fetch rate-limit safety
+  readmeImageBatchSize: 5,
+  readmeImageDelayMs: 800,
 
   // Enrichment settings - simplified for speed
   enrichRepos: false,  // DISABLED - causes rate limits and slowdown
