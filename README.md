@@ -9,6 +9,10 @@
 
 </div>
 
+<div align="center">
+  <img src="docs/demo.gif" alt="GitHub Pulse demo — browsing trending repos, opening a repo detail drawer, the Stats view, and the light theme" width="960" />
+</div>
+
 > **Fork notice:** This repository is a fork of
 > [**furkankoykiran/awesome-trending-repos**](https://github.com/furkankoykiran/awesome-trending-repos).
 > The original concept, the GitHub Trending scraper pipeline, the accumulated
